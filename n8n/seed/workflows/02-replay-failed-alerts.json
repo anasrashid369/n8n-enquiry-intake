@@ -1,0 +1,313 @@
+{
+  "id": "enquiryReplay0002",
+  "name": "Replay failed alerts (protected webhook)",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "replay",
+        "responseMode": "responseNode",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "id": "3771242b-428a-52a0-9962-bcffa4e21cd8",
+      "name": "Replay webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "demoReplayAuth001",
+          "name": "Replay endpoint token"
+        }
+      },
+      "webhookId": "8f0c2a8e-enquiry-replay-demo-0002"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM claim_alerts_for_replay();",
+        "options": {}
+      },
+      "id": "b2e42501-286a-5ed5-8ab3-7696d5a6ea22",
+      "name": "Claim failed alerts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "demoPostgres0001",
+          "name": "Demo Postgres (local)"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "ab571e06-56f3-5e02-9aae-9e8e6a692614",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "number",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b3412680-e6de-5bff-8300-8ac546cfee37",
+      "name": "Anything to replay?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'replayed', replayed: 0, sent: 0, failed: 0 }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "39e52b7a-71ff-55aa-bade-839b855fc633",
+      "name": "Nothing to replay",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// ---- shared helpers (identical in both workflows) ----\nconst TEAM_INBOX = {\n  web: 'web-team@studio.example',\n  seo: 'seo-team@studio.example',\n  support: 'support@studio.example',\n  general: 'hello@studio.example',\n};\nconst esc = (s) => String(s ?? '')\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\nconst oneLine = (s) => String(s ?? '').replace(/[\\r\\n]+/g, ' ').slice(0, 120);\nfunction buildAlert(r) {\n  const to = TEAM_INBOX[r.route] || TEAM_INBOX.general;\n  const subject = oneLine(`New enquiry [${r.route}] ${r.name} - ${r.service}`);\n  const rows = [\n    ['Name', r.name], ['Email', r.email], ['Phone', r.phone || '-'],\n    ['Company', r.company || '-'], ['Service', r.service], ['Route', r.route],\n    ['Source', r.source || 'website'],\n  ];\n  const html = '<h2>New enquiry</h2><table>' +\n    rows.map(([k, v]) => `<tr><td><b>${esc(k)}</b></td><td>${esc(v)}</td></tr>`).join('') +\n    `</table><h3>Message</h3><p style=\"white-space:pre-wrap\">${esc(r.message)}</p>` +\n    '<p style=\"color:#666\">Reply within your promised response time. This alert was sent once; duplicates are suppressed.</p>';\n  const text = rows.map(([k, v]) => `${k}: ${v}`).join('\\n') + `\\n\\nMessage:\\n${r.message}`;\n  return { to, subject, html, text };\n}\n\nreturn $input.all().map((item, i) => {\n  const r = item.json;\n  return { json: { id: r.id, alert: buildAlert(r) }, pairedItem: i };\n});\n"
+      },
+      "id": "67b07143-4be5-536c-92b4-e3e4d85cbeb5",
+      "name": "Compose alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "intake-bot@studio.example",
+        "toEmail": "={{ $json.alert.to }}",
+        "subject": "={{ $json.alert.subject }}",
+        "emailFormat": "both",
+        "text": "={{ $json.alert.text }}",
+        "html": "={{ $json.alert.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "5ed114ac-e46b-5583-a3ac-19406c0df372",
+      "name": "Resend alert email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        200
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "demoSmtpMailpit01",
+          "name": "Demo SMTP (Mailpit, local)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Turn the email node's result into ok / error for the database.\nconst out = [];\nfor (let i = 0; i < $input.all().length; i++) {\n  const item = $input.all()[i];\n  const err = item.json.error;\n  const id = $('Compose alert').itemMatching(i).json.id;\n  out.push({ json: { id, ok: !err, error: err ? (typeof err === 'string' ? err : (err.message || JSON.stringify(err))) : null }, pairedItem: i });\n}\nreturn out;\n"
+      },
+      "id": "b49ae3dc-0b64-5b33-82a4-1b78829b234d",
+      "name": "Replay result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM mark_alert($1, $2, $3);",
+        "options": {
+          "queryReplacement": "={{ [ $json.id, $json.ok, $json.error ] }}"
+        }
+      },
+      "id": "51b1330d-efea-51e9-b167-893fae3234a0",
+      "name": "Record replay outcome",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1320,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "demoPostgres0001",
+          "name": "Demo Postgres (local)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst all = $input.all();\nconst sent = all.filter((i) => i.json.r_alert_status === 'sent').length;\nreturn [{ json: { status: 'replayed', replayed: all.length, sent, failed: all.length - sent } }];\n"
+      },
+      "id": "9dbcbac5-970f-582c-9716-c0f46f976f3a",
+      "name": "Summarise",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "4328487f-0944-54e9-9cc9-89ba84f72e8a",
+      "name": "Respond summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        200
+      ]
+    }
+  ],
+  "connections": {
+    "Replay webhook": {
+      "main": [
+        [
+          {
+            "node": "Claim failed alerts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim failed alerts": {
+      "main": [
+        [
+          {
+            "node": "Anything to replay?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to replay?": {
+      "main": [
+        [
+          {
+            "node": "Compose alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing to replay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose alert": {
+      "main": [
+        [
+          {
+            "node": "Resend alert email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resend alert email": {
+      "main": [
+        [
+          {
+            "node": "Replay result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replay result": {
+      "main": [
+        [
+          {
+            "node": "Record replay outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record replay outcome": {
+      "main": [
+        [
+          {
+            "node": "Summarise",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarise": {
+      "main": [
+        [
+          {
+            "node": "Respond summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}

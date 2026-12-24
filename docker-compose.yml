@@ -1,0 +1,73 @@
+# Enquiry intake demo: everything runs locally, nothing leaves your machine.
+#   docker compose up -d --wait   -> start and wait until ready (first run imports the workflows)
+#   docker compose down -v    -> stop and delete all demo data
+#
+# The secrets below are DEMO VALUES for a local sandbox. Change them (in a .env
+# file, see .env.example) before running this anywhere other than your laptop.
+
+name: enquiry-intake-demo
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: intake
+      POSTGRES_USER: intake
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intake-demo-password}
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:55432:5432"   # localhost only; used by the tests
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intake -d intake"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:-v1.35.1}
+    ports:
+      - "127.0.0.1:8025:8025"    # web inbox: http://localhost:8025
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  n8n:
+    image: n8nio/n8n:${N8N_VERSION:-3.7.6}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    entrypoint: ["/bin/sh", "/seed/entrypoint.sh"]
+    environment:
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-local-demo-encryption-key-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intake-demo-password}
+      REPLAY_TOKEN: ${REPLAY_TOKEN:-local-demo-replay-token}
+      GENERIC_TIMEZONE: UTC
+      TZ: UTC
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_SECURE_COOKIE: "false"
+      N8N_RUNNERS_GRANT_TOKEN_TTL: "120"   # slow first starts exceeded the 30 s default
+      N8N_WEBHOOK_URL: http://localhost:5678/
+    volumes:
+      - ./n8n/seed:/seed:ro
+      - n8ndata:/home/node/.n8n
+    ports:
+      - "127.0.0.1:5678:5678"    # n8n editor + webhooks
+    healthcheck:
+      # "healthy" only once the workflows are seeded and published (stamp file)
+      test: ["CMD-SHELL", "test -f /home/node/.n8n/.demo-seed-hash && wget -qO- http://localhost:5678/healthz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20m
+
+volumes:
+  pgdata:
+  n8ndata:

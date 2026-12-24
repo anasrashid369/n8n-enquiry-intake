@@ -1,0 +1,353 @@
+{
+  "id": "enquiryIntake001",
+  "name": "Enquiry intake (webhook)",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enquiry",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "a4585622-073b-5b82-8ee2-320cdd339ebe",
+      "name": "Enquiry webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "8f0c2a8e-enquiry-intake-demo-0001"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// ---- shared helpers (identical in both workflows) ----\nconst TEAM_INBOX = {\n  web: 'web-team@studio.example',\n  seo: 'seo-team@studio.example',\n  support: 'support@studio.example',\n  general: 'hello@studio.example',\n};\nconst esc = (s) => String(s ?? '')\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\nconst oneLine = (s) => String(s ?? '').replace(/[\\r\\n]+/g, ' ').slice(0, 120);\nfunction buildAlert(r) {\n  const to = TEAM_INBOX[r.route] || TEAM_INBOX.general;\n  const subject = oneLine(`New enquiry [${r.route}] ${r.name} - ${r.service}`);\n  const rows = [\n    ['Name', r.name], ['Email', r.email], ['Phone', r.phone || '-'],\n    ['Company', r.company || '-'], ['Service', r.service], ['Route', r.route],\n    ['Source', r.source || 'website'],\n  ];\n  const html = '<h2>New enquiry</h2><table>' +\n    rows.map(([k, v]) => `<tr><td><b>${esc(k)}</b></td><td>${esc(v)}</td></tr>`).join('') +\n    `</table><h3>Message</h3><p style=\"white-space:pre-wrap\">${esc(r.message)}</p>` +\n    '<p style=\"color:#666\">Reply within your promised response time. This alert was sent once; duplicates are suppressed.</p>';\n  const text = rows.map(([k, v]) => `${k}: ${v}`).join('\\n') + `\\n\\nMessage:\\n${r.message}`;\n  return { to, subject, html, text };\n}\n\n// ---- validation and normalisation ----\nconst ROUTES = {\n  'website': 'web', 'web design': 'web', 'development': 'web', 'ecommerce': 'web',\n  'seo': 'seo', 'marketing': 'seo',\n  'support': 'support', 'maintenance': 'support',\n};\nconst MAX_MESSAGE = 5000;\nconst clean = (v) => (v === undefined || v === null) ? '' : String(v).trim();\n\nconst out = [];\nfor (const item of $input.all()) {\n  const b = (item.json.body && typeof item.json.body === 'object') ? item.json.body : {};\n  const name = clean(b.name);\n  const email = clean(b.email).toLowerCase();\n  const phone = clean(b.phone);\n  const company = clean(b.company);\n  const serviceRaw = clean(b.service);\n  const message = clean(b.message);\n  const source = clean(b.source) || 'website';\n\n  const errors = [];\n  if (!name) errors.push({ field: 'name', error: 'required' });\n  else if (name.length > 200) errors.push({ field: 'name', error: 'too_long' });\n  if (!email) errors.push({ field: 'email', error: 'required' });\n  else if (email.length > 254 || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(email)) errors.push({ field: 'email', error: 'invalid' });\n  if (phone && !/^[0-9+()\\-.\\s]{6,25}$/.test(phone)) errors.push({ field: 'phone', error: 'invalid' });\n  if (company.length > 200) errors.push({ field: 'company', error: 'too_long' });\n  if (!message) errors.push({ field: 'message', error: 'required' });\n  else if (message.length > MAX_MESSAGE) errors.push({ field: 'message', error: 'too_long', max: MAX_MESSAGE });\n\n  // Never lose a lead over a dropdown value: unknown or empty service goes to 'general'.\n  const service = serviceRaw || 'not specified';\n  const route = ROUTES[serviceRaw.toLowerCase()] || 'general';\n\n  const record = { dedupe_key: email, name, email, phone, company, service, route, message, source };\n  out.push({ json: { valid: errors.length === 0, errors, record, alert: errors.length ? null : buildAlert(record) }, pairedItem: out.length });\n}\nreturn out;\n"
+      },
+      "id": "7fd21f1a-4cd5-5776-a54d-6d87cdf72f3b",
+      "name": "Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "65db440e-ef31-55bd-a87f-973ef6d75318",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "cbc69783-c91d-5cb3-8b84-37c5dc47fc49",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', errors: $json.errors }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "5da0d365-4ea1-5015-9303-fd7ab4cb4ff5",
+      "name": "Reject 422",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM upsert_enquiry($1, $2, $3, $4, $5, $6, $7, $8, $9);",
+        "options": {
+          "queryReplacement": "={{ [ $json.record.dedupe_key, $json.record.name, $json.record.email, $json.record.phone, $json.record.company, $json.record.service, $json.record.route, $json.record.message, $json.record.source ] }}"
+        }
+      },
+      "id": "4d03ba6f-b951-52ae-837a-c61827caf7da",
+      "name": "Store or dedupe",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        660,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "demoPostgres0001",
+          "name": "Demo Postgres (local)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "9d6e4a3e-c985-59a5-ad9f-69a2eb464213",
+              "leftValue": "={{ $json.r_should_alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "43e0d6dd-53cc-57e1-9e6a-451e7774f4d3",
+      "name": "Send alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $json.r_action, id: Number($json.r_id), route: $json.r_route, alert: 'already_sent' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "5cd25e50-52c8-5043-9236-3d49ed590c3c",
+      "name": "Duplicate 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "intake-bot@studio.example",
+        "toEmail": "={{ $('Validate').item.json.alert.to }}",
+        "subject": "={{ $('Validate').item.json.alert.subject }}",
+        "emailFormat": "both",
+        "text": "={{ $('Validate').item.json.alert.text }}",
+        "html": "={{ $('Validate').item.json.alert.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "030f43c9-6948-5817-b365-465c9dd75b89",
+      "name": "Send alert email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        120
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "demoSmtpMailpit01",
+          "name": "Demo SMTP (Mailpit, local)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Turn the email node's result into ok / error for the database.\nconst out = [];\nfor (let i = 0; i < $input.all().length; i++) {\n  const item = $input.all()[i];\n  const err = item.json.error;\n  const id = $('Store or dedupe').itemMatching(i).json.r_id;\n  out.push({ json: { id, ok: !err, error: err ? (typeof err === 'string' ? err : (err.message || JSON.stringify(err))) : null }, pairedItem: i });\n}\nreturn out;\n"
+      },
+      "id": "afb0a18a-1f44-5813-ba95-8d682e1d0f52",
+      "name": "Alert result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM mark_alert($1, $2, $3);",
+        "options": {
+          "queryReplacement": "={{ [ $json.id, $json.ok, $json.error ] }}"
+        }
+      },
+      "id": "833d696a-1421-5f16-b658-9b5aa47ecc48",
+      "name": "Record alert outcome",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        120
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "demoPostgres0001",
+          "name": "Demo Postgres (local)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $('Store or dedupe').item.json.r_action, id: Number($json.r_id), route: $('Store or dedupe').item.json.r_route, alert: $json.r_alert_status === 'sent' ? 'sent' : 'failed_queued_for_replay' }) }}",
+        "options": {
+          "responseCode": "={{ $json.r_alert_status === 'sent' ? ($('Store or dedupe').item.json.r_action === 'created' ? 201 : 200) : 202 }}"
+        }
+      },
+      "id": "1a72e540-195a-56cb-bb14-8f2b4094d240",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        120
+      ]
+    }
+  ],
+  "connections": {
+    "Enquiry webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Store or dedupe",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject 422",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store or dedupe": {
+      "main": [
+        [
+          {
+            "node": "Send alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send alert?": {
+      "main": [
+        [
+          {
+            "node": "Send alert email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Duplicate 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send alert email": {
+      "main": [
+        [
+          {
+            "node": "Alert result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert result": {
+      "main": [
+        [
+          {
+            "node": "Record alert outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record alert outcome": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}
