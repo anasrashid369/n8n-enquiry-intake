@@ -55,8 +55,17 @@ const OUTBOX = 'enquiry-outbox-v1';
 const DELAYS = [5, 10, 20, 30];            // seconds between automatic retries, then every 30 s
 const f = document.getElementById('f'), out = document.getElementById('result');
 
-const readBox = () => { try { return JSON.parse(localStorage.getItem(OUTBOX)) || []; } catch { return []; } };
-const writeBox = (items) => { try { localStorage.setItem(OUTBOX, JSON.stringify(items)); } catch { /* storage full or blocked */ } };
+// If the browser blocks or fills up storage, keep the outbox in memory instead, so the
+// enquiry is still sent (and retried while this page stays open).
+let memBox = [], memOnly = false;
+const readBox = () => {
+  if (memOnly) return memBox;
+  try { return JSON.parse(localStorage.getItem(OUTBOX)) || []; } catch { memOnly = true; return memBox; }
+};
+const writeBox = (items) => {
+  memBox = items;
+  if (!memOnly) { try { localStorage.setItem(OUTBOX, JSON.stringify(items)); } catch { memOnly = true; } }
+};
 const removeFromBox = (id) => writeBox(readBox().filter((x) => x.id !== id));
 
 function show(cls, text, mailtoFor) {
@@ -111,7 +120,9 @@ async function flush() {
   const left = readBox();
   if (left.length) {
     const wait = DELAYS[Math.min(round, DELAYS.length - 1)]; round += 1;
-    show('warn', `We couldn't reach our enquiry system just now. Your enquiry is saved in this browser and will be sent automatically (next try in ${wait} s, while this page is open, or when you next open it).`, left[left.length - 1].data);
+    show('warn', memOnly
+      ? `We couldn't reach our enquiry system just now. This browser can't store your enquiry, so please keep this page open: it will be sent automatically (next try in ${wait} s).`
+      : `We couldn't reach our enquiry system just now. Your enquiry is saved in this browser and will be sent automatically (next try in ${wait} s, while this page is open, or when you next open it).`, left[left.length - 1].data);
     timer = setTimeout(flush, wait * 1000);
   } else { round = 0; }
 }

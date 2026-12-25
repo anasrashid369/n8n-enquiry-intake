@@ -1,6 +1,6 @@
 # Enquiry intake that doesn't lose leads (n8n + Postgres, local demo)
 
-A small, tested n8n system for website enquiries. It validates each enquiry, saves it, merges accidental resubmissions, routes it to the right team and alerts them once. When the alert can't be sent, the lead is still saved, the failure is recorded, and an automatic retry every 5 minutes (or a protected manual replay) sends the missed alert **once**. (Strictly, "at least once": a second copy is possible only if n8n crashes in the middle of sending; see [design decision 5](docs/design-decisions.md).) If email stays down for 15 minutes, **one** message goes to a second channel (a Slack/Teams-style webhook), and one more when alerts flow again. If n8n itself can't be reached, the form keeps the enquiry in the visitor's browser, offers an email link, and resends it when the intake is back.
+A small, tested n8n system for website enquiries. It validates each enquiry, saves it, merges accidental resubmissions, routes it to the right team and alerts them once. When the alert can't be sent, the lead is still saved, the failure is recorded, and an automatic retry every 5 minutes (or a protected manual replay) sends the missed alert **once**. (Strictly, "at least once": a second copy is possible only if n8n crashes in the middle of sending; see [design decision 5](docs/design-decisions.md).) If an enquiry's alert is still unsent after 15 minutes (checked with each 5-minute retry, so 15–20 minutes), **one** message goes to a second channel (a Slack/Teams-style webhook), and one more when alerts flow again. If n8n itself can't be reached, the form keeps the enquiry in the visitor's browser, offers an email link, and resends it when the intake is back.
 
 > **Personal demonstration project, not a client deployment.** Built by Anas Rashid to show how I build and test automations. Everything runs locally with dummy data; no email leaves your machine.
 
@@ -33,8 +33,8 @@ flowchart LR
 | Spam or script in a message renders in the team's inbox | Stored as written, HTML-escaped in the alert | 7 |
 | Alerts fail silently (expired password, outage) | Lead saved first; failure recorded with its reason; retried automatically every 5 minutes | 9 (+ manual check of the auto-retry, see below) |
 | Retrying risks double alerts | Replay claims failed alerts atomically; running it twice is harmless | 9 |
-| The automation server is down, so the website form just errors and the lead walks away | The form keeps the enquiry in the visitor's browser, shows an email link, and resends automatically (while the page is open, or when they come back); resends are merged, never duplicated | 12 (n8n really stopped, real form in a headless browser) |
-| Email stays broken and nobody notices for days | After 15 minutes of failures, **one** message to a team chat webhook (Slack/Teams style), then one "recovered" message; no names or emails in the chat | 13 |
+| The automation server is down, so the website form just errors and the lead walks away | The form keeps the enquiry in the visitor's browser, shows an email link, and resends automatically (while the page is open, or when they come back); resends within 24 hours are merged, not duplicated | 12 (n8n really stopped, real form in a headless browser); 16 (browser storage blocked) |
+| Email stays broken and nobody notices for days | When an alert is still unsent after 15 minutes, **one** message to a team chat webhook (Slack/Teams style), then one "recovered" message; no names or emails in the chat | 13 |
 | The chat channel is down too | The failed chat post is recorded and retried; it still arrives once | 14 |
 | A typo in the escalation settings silently disables it | n8n refuses to start and says which setting is wrong | 15 |
 
@@ -97,14 +97,16 @@ If the Chromium download is a problem, `PLAYWRIGHT_CHANNEL=chrome pytest -v` (or
 The tests use the running stack the way a website would: they POST to the webhook (test 12 uses the real form in a headless browser) and then check the real database, the real inbox and the team chat stand-in. Each test starts from an empty database, inbox and chat. Some tests really break things and always repair them afterwards, even if they fail:
 - test 9 stops Mailpit; tests 13 and 14 stop Mailpit and (14) the team chat receiver;
 - test 12 stops **n8n itself** and waits for it to restart (64–107 s for that test in the runs so far), the slowest test;
-- test 15 starts three throwaway n8n containers with bad settings (the running one is not touched).
+- test 15 starts three throwaway n8n containers with bad settings (the running one is not touched);
+- test 16 blocks the browser's storage and stops n8n: the form must still send, and keep the enquiry in memory while the page is open.
 
 Tests 13 and 14 don't wait 15 minutes: they move the enquiry's timestamp back in the database. If you change `ESCALATE_AFTER_MINUTES`, set the same variable in the shell that runs `pytest`.
 
 ### Latest results (real runs, not illustrative)
 | Date | Environment | Result |
 |---|---|---|
-| 26 Dec 2026 | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **17 passed in 360.63 s** after `docker compose down -v` and a fresh `up -d --wait` (299 s) with the current files, browser test using Playwright's Chromium. An earlier full run on a fresh stack, with slightly earlier files and Google Chrome for the browser test: 17 passed in 652.72 s. Test 12 alone with the default headless browser: passed in 76 s. Not yet repeated by an independent tester. |
+| 26 Dec 2026 (latest) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **18 passed in 408.55 s** after `docker compose down -v` and a fresh `up -d --wait` (447 s) with the current files (test 16 added), browser tests using Playwright's Chromium. Test 16 was also run against the previous form and failed as expected (stuck on "Sending…"). Not yet repeated by an independent tester. |
+| 26 Dec 2026 (earlier, 17-test version) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **17 passed in 360.63 s** after `docker compose down -v` and a fresh `up -d --wait` (299 s) with the current files, browser test using Playwright's Chromium. An earlier full run on a fresh stack, with slightly earlier files and Google Chrome for the browser test: 17 passed in 652.72 s. Test 12 alone with the default headless browser: passed in 76 s. Not yet repeated by an independent tester. |
 | 24 Dec 2026 | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9 | **11 passed in each of 2 runs** after a clean rebuild with the files at that time (93–96 s per run). An independent tester following only this README on the same machine: **11 passed in 122.74 s**, plus all four browser-form cases (valid, resubmitted, invalid email, HTML in the message) behaving as described. Earlier 10-test version: 10 passed in each of 4 runs. |
 
 The 24 Dec results are for the earlier 11-test version. The 5-minute auto-retry has no automated test (it would make the suite wait up to 5 minutes). It was checked by hand: email switched off → enquiry submitted → email switched back on → **no manual replay** → the alert arrived on its own 91 s later (one email, 2 attempts recorded). Checked once, on Windows.
@@ -120,7 +122,7 @@ n8n/seed/entrypoint.sh           imports and publishes the workflows on start
 form/index.html                  a plain demo enquiry form (keeps unsent enquiries and resends them)
 team-chat/receiver.py            local stand-in for a Slack/Teams incoming webhook (standard library only)
 demo.py                          helper for the 2-minute demo (standard library only)
-tests/                           17 end-to-end pytest cases (test_intake.py: 1–11, test_outages.py: 12–15)
+tests/                           18 end-to-end pytest cases (test_intake.py: 1–11, test_outages.py: 12–16)
 docs/design-decisions.md         why it's built this way, with trade-offs
 ```
 
@@ -137,12 +139,14 @@ The routing rules (which service goes to which team inbox) are in the **Validate
 
 **If n8n itself is down, nobody is told** (it can't escalate its own outage); a client build adds outside monitoring that checks n8n's health address. **If the database is down**, the intake answers with an error, the form keeps and resends the enquiry as above, and no escalation can be raised (it lives in the database). **If email and the chat channel both stay down**, everything is recorded and retried, but no person hears about it until one of them works. If an incident ends before the chat message could be delivered, nothing is sent afterwards.
 
-The escalation is tested only against the local stand-in, **not against real Slack or Microsoft Teams** (current Teams webhooks may need a different message body). It reaches a person between 15 and about 20 minutes after the first failure, because it is checked when the 5-minute retry runs. The automatic 5-minute schedule itself still has no automated test (the tests call the same replay directly).
+The escalation is tested only against the local stand-in, **not against real Slack or Microsoft Teams** (current Teams webhooks may need a different message body). It reaches a person between 15 and about 20 minutes after the enquiry arrived (by design; not timed), because it is checked when the 5-minute retry runs and is measured from the enquiry's arrival. **An alert that can never be delivered** (for example a wrong team address) keeps the incident open, so a later outage is not announced again, and retries have no upper limit. The automatic 5-minute schedule itself still has no automated test (the tests call the same replay directly).
+
+**Limits of the browser outbox:** queued enquiries never expire and are not encrypted, so any script on the client's site (analytics, chat widgets) can read them, and so can the next person on a shared computer. If the browser blocks storage, the enquiry is kept only in memory and resent only while that page stays open (test 16). A late enquiry is stored with its delivery time; the original `queued_at` time isn't sent. A stale resend that now gets a 422 is deleted from the browser and lost. The form was tested only in Chromium/Chrome, not Safari or Firefox. Team chat timestamps are UTC.
 
 Edge cases found by an independent tester: a request that isn't valid JSON gets n8n's own 422 message rather than the field list; a request body of many megabytes (20 MB tested) gets a plain HTTP 500 (nothing is saved and the system stays up); form-encoded posts are also accepted. The duplicate check ignores letter case and extra spaces in the message. A resent enquiry is recognised as a duplicate only within 24 hours. No real CRM · no rate limiting, CAPTCHA or honeypot · no AI classification. Each is a normal next step in a client project.
 
 ## What this would look like for your business
-- **Your form stays as it is.** Most form tools (WordPress plugins, Webflow, HubSpot, a custom site) can post to a webhook, so the change is pointing the form at your n8n address.
+- **Your form stays as it is.** Many form tools can post to a webhook (some need a paid plan or add-on); I check yours before quoting.
 - **Alerts go where your team already works:** email, Slack or Teams, and, where it has an API, your CRM.
 - **Hosting:** either n8n's own paid cloud plan or self-hosted on a server you control. You own the account and the workflows.
 - **Scope and price are fixed and agreed in writing before any work starts.** You get a handover note and the same kind of tests as this repo.

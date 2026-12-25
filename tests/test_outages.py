@@ -1,10 +1,11 @@
-"""Four cases that really break part of the system (they stop containers).
+"""Five cases that really break part of the system (they stop containers).
 
 12  n8n is down while visitors use the real form in a headless browser.
 13  Email stays down: a second channel tells the team once (even with overlapping retries),
     then says it recovered.
 14  Email AND the chat channel are down: the escalation waits and is sent once.
 15  Configuration guard: bad escalation settings stop n8n from starting (no silent misconfiguration).
+16  Browser storage is blocked: the form still sends, and still retries while the page is open.
 
 Every outage is undone in a `finally`, so a failing test still leaves the stack healthy.
 """
@@ -253,3 +254,39 @@ def test_15_bad_escalation_settings_stop_start_up(minutes, url, expected):
         cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert out.returncode != 0
     assert expected in out.stdout + out.stderr
+
+
+# 16 ─ The visitor's browser blocks storage (e.g. "block all site data"). The form must still
+#      send the enquiry, and while n8n is down it must keep it in memory and retry while the
+#      page stays open, saying so honestly.
+BLOCK_STORAGE = ("Object.defineProperty(window, 'localStorage', "
+                 "{ configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } });")
+
+
+def test_16_storage_blocked_form_still_delivers(browser, n8n_outage):
+    ctx = browser.new_context()
+    ctx.add_init_script(BLOCK_STORAGE)
+    try:
+        page = ctx.new_page()
+        page.goto(FORM)
+        assert page.evaluate("(() => { try { localStorage; return 'open'; } catch (e) { return 'blocked'; } })()") == "blocked"
+
+        # n8n up: delivered straight away (the old form did this; the outbox must not break it).
+        fill_form(page, enquiry(name="Blocked Up", email="blocked-up@example.com"))
+        expect(page.locator("#result")).to_contain_text("received", timeout=45_000)
+
+        # n8n down: kept in memory, honest message, delivered once n8n is back.
+        n8n_outage.stop()
+        fill_form(page, enquiry(name="Blocked Down", email="blocked-down@example.com", service="SEO",
+                                message="Storage blocked and n8n down."))
+        expect(page.locator("#result")).to_contain_text("keep this page open", timeout=45_000)
+        assert db_rows("SELECT id FROM enquiries WHERE email = 'blocked-down@example.com'") == []
+        n8n_outage.restore()
+        expect(page.locator("#result")).to_contain_text("has now been delivered", timeout=120_000)
+    finally:
+        ctx.close()
+
+    rows = db_rows("SELECT email, alert_status, alert_attempts FROM enquiries ORDER BY email")
+    assert [r["email"] for r in rows] == ["blocked-down@example.com", "blocked-up@example.com"]
+    assert all(r["alert_status"] == "sent" and r["alert_attempts"] == 1 for r in rows), rows
+    assert len(wait_for_mail_count(2)) == 2
