@@ -6,6 +6,7 @@
     python demo.py bad         # invalid input -> clear errors, nothing stored
     python demo.py outage      # stops Mailpit, submits, shows the lead is kept
     python demo.py replay      # restarts Mailpit, replays failed alerts (twice: second is a no-op)
+    python demo.py escalate    # after `outage`: pretend 15 min passed -> one message in the team chat
     python demo.py status      # what is in the database right now
     python demo.py reset       # empty the database and the inbox
 """
@@ -19,6 +20,8 @@ import urllib.request
 
 N8N = "http://localhost:5678/webhook"
 MAILPIT = "http://localhost:8025/api/v1"
+TEAM_CHAT = "http://localhost:8026"
+ESCALATE_AFTER_MINUTES = int(os.environ.get("ESCALATE_AFTER_MINUTES", "15"))
 TOKEN = os.environ.get("REPLAY_TOKEN", "local-demo-replay-token")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -81,16 +84,28 @@ elif cmd == "replay":
     show("Replay without the token", call(f"{N8N}/replay"))
     show("Replay with the token", call(f"{N8N}/replay", headers={"X-Replay-Token": TOKEN}))
     show("Replay again (should do nothing)", call(f"{N8N}/replay", headers={"X-Replay-Token": TOKEN}))
+elif cmd == "escalate":
+    # Demo shortcut: instead of waiting, make the unsent alerts look older than the threshold.
+    print(f"Pretending the failed alerts are {ESCALATE_AFTER_MINUTES + 1} minutes old (demo shortcut)...")
+    psql(f"UPDATE enquiries SET created_at = created_at - interval '{ESCALATE_AFTER_MINUTES + 1} minutes' "
+         "WHERE alert_status <> 'sent';")
+    show("Retry while email is still down (escalation check runs after every retry)",
+         call(f"{N8N}/replay", headers={"X-Replay-Token": TOKEN}))
+    show("Retry again (no second chat message)", call(f"{N8N}/replay", headers={"X-Replay-Token": TOKEN}))
+    print(f"\nTeam chat (stand-in for Slack/Teams): {TEAM_CHAT}")
 elif cmd == "status":
     psql("SELECT id, name, email, route, duplicate_count AS dups, alert_status, alert_attempts AS tries "
          "FROM enquiries ORDER BY id;")
     psql("SELECT enquiry_id, left(error, 60) AS error, failed_at FROM alert_failures ORDER BY id;")
+    psql("SELECT id, opened_at, notified_at, resolved_at, recovery_notified_at, notify_attempts AS tries, "
+         "left(notify_error, 40) AS chat_error FROM escalations ORDER BY id;")
 elif cmd == "reset":
-    psql("TRUNCATE alert_failures, enquiries RESTART IDENTITY CASCADE;")
-    try:
-        urllib.request.urlopen(urllib.request.Request(f"{MAILPIT}/messages", method="DELETE"), timeout=10)
-    except Exception:
-        pass
-    print("Database and inbox emptied.")
+    psql("TRUNCATE alert_failures, enquiries, escalations RESTART IDENTITY CASCADE;")
+    for url in (f"{MAILPIT}/messages", f"{TEAM_CHAT}/api/messages"):
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, method="DELETE"), timeout=10)
+        except Exception:
+            pass
+    print("Database, inbox and team chat emptied.")
 else:
     print(__doc__)

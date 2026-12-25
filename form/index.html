@@ -40,27 +40,92 @@
     <button type="submit">Send enquiry</button>
   </form>
   <div id="result" role="status"></div>
-  <p class="note">Demo form for a local sandbox. Submissions go to http://localhost:5678 on this computer only.</p>
+  <p class="note">Demo form for a local sandbox. Submissions go to http://localhost:5678 on this computer only. If that can't be reached, the enquiry is kept in this browser and resent automatically.</p>
 </main>
 <script>
+// Enquiry form with a small "outbox": every enquiry is kept in this browser
+// (localStorage) until the intake service confirms it, and resent with growing
+// gaps if the service can't be reached. Resending is safe because the database
+// merges an exact resubmission into the first record (one record, one alert).
+// Limit: it only helps if this browser comes back: the page stays open, or the
+// visitor opens it again later. That is why the email link is offered too.
+const INTAKE = 'http://localhost:5678/webhook/enquiry';
+const FALLBACK_EMAIL = 'hello@studio.example';
+const OUTBOX = 'enquiry-outbox-v1';
+const DELAYS = [5, 10, 20, 30];            // seconds between automatic retries, then every 30 s
 const f = document.getElementById('f'), out = document.getElementById('result');
+
+const readBox = () => { try { return JSON.parse(localStorage.getItem(OUTBOX)) || []; } catch { return []; } };
+const writeBox = (items) => { try { localStorage.setItem(OUTBOX, JSON.stringify(items)); } catch { /* storage full or blocked */ } };
+const removeFromBox = (id) => writeBox(readBox().filter((x) => x.id !== id));
+
+function show(cls, text, mailtoFor) {
+  out.className = cls; out.style.display = 'block'; out.textContent = text;
+  if (mailtoFor) {
+    const d = mailtoFor;
+    const body = `Name: ${d.name}\nEmail: ${d.email}\nPhone: ${d.phone || '-'}\nCompany: ${d.company || '-'}\nService: ${d.service}\n\n${d.message}`;
+    const a = document.createElement('a');
+    a.id = 'fallback-email';
+    a.href = `mailto:${FALLBACK_EMAIL}?subject=${encodeURIComponent('Enquiry: ' + d.service)}&body=${encodeURIComponent(body)}`;
+    a.textContent = `email us at ${FALLBACK_EMAIL}`;
+    out.append(' If it is urgent, ', a, '.');
+  }
+}
+
+// Send one enquiry. Returns 'done' (the service answered), or 'retry'.
+async function deliver(item) {
+  let r;
+  try {
+    r = await fetch(INTAKE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(30000),
+                              body: JSON.stringify(item.attempts > 0 ? { ...item.data, source: 'website (sent late from browser)' } : item.data) });
+  } catch (err) { return 'retry'; }                       // unreachable, or no answer in 30 s
+  const body = await r.json().catch(() => ({}));
+  const late = item.attempts > 0;
+  if (r.status === 201 || r.status === 200 || r.status === 202) {
+    removeFromBox(item.id);
+    if (r.status === 201) show('ok', late ? `Your enquiry has now been delivered (#${body.id}). The ${body.route} team has been alerted.` : `Thanks, enquiry #${body.id} received. The ${body.route} team has been alerted.`);
+    else if (r.status === 200) show('ok', late ? `Your enquiry has now been delivered (#${body.id}).` : `Thanks, we already have your enquiry (#${body.id}), so no duplicate was created.`);
+    else show('warn', `Thanks, enquiry #${body.id} is saved. (Demo: the team alert failed and is queued for replay.)`);
+    return 'done';
+  }
+  if (r.status === 422) {                                  // will never succeed as sent: stop retrying
+    removeFromBox(item.id);
+    show('bad', Array.isArray(body.errors) ? 'Please check: ' + body.errors.map((x) => `${x.field} (${x.error})`).join(', ') : `The service rejected the request: ${body.message || 'invalid request'}`);
+    return 'done';
+  }
+  return 'retry';                                          // any other answer (5xx, 404, ...)
+}
+
+let timer = null, round = 0, busy = false, again = false;
+async function flush() {
+  if (busy) { again = true; return; }                     // a send is in flight: run once more after it
+  busy = true; again = false; clearTimeout(timer); timer = null;
+  try {
+    for (const item of readBox()) {
+      if (await deliver(item) === 'retry') {
+        writeBox(readBox().map((x) => x.id === item.id ? { ...x, attempts: x.attempts + 1 } : x));
+      }
+    }
+  } finally { busy = false; }
+  if (again) return flush();
+  const left = readBox();
+  if (left.length) {
+    const wait = DELAYS[Math.min(round, DELAYS.length - 1)]; round += 1;
+    show('warn', `We couldn't reach our enquiry system just now. Your enquiry is saved in this browser and will be sent automatically (next try in ${wait} s, while this page is open, or when you next open it).`, left[left.length - 1].data);
+    timer = setTimeout(flush, wait * 1000);
+  } else { round = 0; }
+}
+
 f.addEventListener('submit', async (e) => {
   e.preventDefault();
   const data = Object.fromEntries(new FormData(f).entries());
+  const id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+  writeBox([...readBox(), { id, data, attempts: 0, queued_at: new Date().toISOString() }]);   // keep it before sending
   out.className = ''; out.textContent = 'Sending…'; out.style.display = 'block';
-  try {
-    let r;
-    try { r = await fetch('http://localhost:5678/webhook/enquiry', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
-    }); } catch (err) { out.className = 'bad'; out.textContent = 'Could not reach the intake service. Is the demo running?'; return; }
-    const body = await r.json().catch(() => ({}));
-    if (r.status === 201) { out.className = 'ok'; out.textContent = `Thanks, enquiry #${body.id} received. The ${body.route} team has been alerted.`; }
-    else if (r.status === 200) { out.className = 'ok'; out.textContent = `Thanks, we already have your enquiry (#${body.id}), so no duplicate was created.`; }
-    else if (r.status === 202) { out.className = 'warn'; out.textContent = `Thanks, enquiry #${body.id} is saved. (Demo: the team alert failed and is queued for replay.)`; }
-    else if (r.status === 422) { out.className = 'bad'; out.textContent = Array.isArray(body.errors) ? 'Please check: ' + body.errors.map(x => `${x.field} (${x.error})`).join(', ') : `The service rejected the request: ${body.message || 'invalid request'}`; }
-    else { out.className = 'bad'; out.textContent = `Unexpected response ${r.status}`; }
-  } catch (err) { out.className = 'bad'; out.textContent = `Unexpected error: ${err.message}`; }
+  round = 0; await flush();
 });
+window.addEventListener('online', () => { round = 0; flush(); });
+if (readBox().length) flush();                             // a visitor coming back sends what is waiting
 </script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 # Enquiry intake demo: everything runs locally, nothing leaves your machine.
 #   docker compose up -d --wait   -> start and wait until ready (first run imports the workflows)
+#   (n8n + Postgres + Mailpit + a local stand-in for a Slack/Teams webhook)
 #   docker compose down -v    -> stop and delete all demo data
 #
 # The secrets below are DEMO VALUES for a local sandbox. Change them (in a .env
@@ -35,6 +36,22 @@ services:
       timeout: 3s
       retries: 20
 
+  # Stand-in for a Slack/Teams incoming webhook: receives the "alerts keep
+  # failing" escalation messages so you can see them. A real build points
+  # ESCALATION_WEBHOOK_URL at the client's own Slack/Teams webhook instead.
+  team-chat:
+    image: python:3.12-alpine
+    command: ["python", "-u", "/app/receiver.py"]
+    volumes:
+      - ./team-chat:/app:ro
+    ports:
+      - "127.0.0.1:8026:8026"    # received messages: http://localhost:8026
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8026/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   n8n:
     image: n8nio/n8n:${N8N_VERSION:-3.7.6}
     depends_on:
@@ -42,11 +59,16 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+      team-chat:
+        condition: service_started
     entrypoint: ["/bin/sh", "/seed/entrypoint.sh"]
     environment:
       N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-local-demo-encryption-key-change-me}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intake-demo-password}
       REPLAY_TOKEN: ${REPLAY_TOKEN:-local-demo-replay-token}
+      # Second channel: tell a person when alerts have been failing this long.
+      ESCALATE_AFTER_MINUTES: ${ESCALATE_AFTER_MINUTES:-15}
+      ESCALATION_WEBHOOK_URL: ${ESCALATION_WEBHOOK_URL:-http://team-chat:8026/hooks/enquiry-alerts}
       GENERIC_TIMEZONE: UTC
       TZ: UTC
       N8N_DIAGNOSTICS_ENABLED: "false"

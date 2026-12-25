@@ -15,6 +15,8 @@ import requests
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 N8N = os.environ.get("N8N_URL", "http://localhost:5678")
 MAILPIT = os.environ.get("MAILPIT_URL", "http://localhost:8025")
+TEAM_CHAT = os.environ.get("TEAM_CHAT_URL", "http://localhost:8026")
+ESCALATE_AFTER_MINUTES = int(os.environ.get("ESCALATE_AFTER_MINUTES", "15"))
 REPLAY_TOKEN = os.environ.get("REPLAY_TOKEN", "local-demo-replay-token")
 PG_DSN = (
     "host=127.0.0.1 port=55432 dbname=intake user=intake "
@@ -65,6 +67,34 @@ def compose(*args):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def chat_messages():
+    r = requests.get(f"{TEAM_CHAT}/api/messages", timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def wait_for_http(url, timeout=60, ok=lambda r: r.ok, method="GET", **kw):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if ok(requests.request(method, url, timeout=5, **kw)):
+                return
+        except requests.RequestException:
+            pass
+        time.sleep(1)
+    raise RuntimeError(f"{url} did not come back within {timeout} s")
+
+
+def wait_for_team_chat(timeout=30):
+    wait_for_http(f"{TEAM_CHAT}/healthz", timeout)
+
+
+def wait_for_intake(timeout=300):
+    """n8n is back when the intake webhook answers an empty POST with 422."""
+    wait_for_http(f"{N8N}/webhook/enquiry", timeout, ok=lambda r: r.status_code == 422,
+                  method="POST", json={})
+
+
 def wait_for_mailpit(timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -82,8 +112,9 @@ def wait_for_mailpit(timeout=30):
 def clean_state():
     """Every test starts with an empty database and an empty inbox."""
     with psycopg.connect(PG_DSN) as conn:
-        conn.execute("TRUNCATE alert_failures, enquiries RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE alert_failures, enquiries, escalations RESTART IDENTITY CASCADE")
     requests.delete(f"{MAILPIT}/api/v1/messages", timeout=10)
+    requests.delete(f"{TEAM_CHAT}/api/messages", timeout=10)
     yield
 
 

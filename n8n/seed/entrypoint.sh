@@ -10,8 +10,24 @@
 #     restarting it.
 set -e
 
+# Escalation settings (second channel) are written into the workflows at import
+# time, like the credentials below. Check them first: they end up in SQL/JSON.
+ESCALATE_AFTER_MINUTES=${ESCALATE_AFTER_MINUTES:-15}
+ESCALATION_WEBHOOK_URL=${ESCALATION_WEBHOOK_URL:-http://team-chat:8026/hooks/enquiry-alerts}
+case "$ESCALATE_AFTER_MINUTES" in
+  ''|*[!0-9]*) echo "[seed] ESCALATE_AFTER_MINUTES must be a whole number of minutes"; exit 1 ;;
+esac
+case "$ESCALATION_WEBHOOK_URL" in
+  http://*|https://*) ;;
+  *) echo "[seed] ESCALATION_WEBHOOK_URL must start with http:// or https://"; exit 1 ;;
+esac
+case "$ESCALATION_WEBHOOK_URL" in
+  *[\"\\\ ]*) echo "[seed] ESCALATION_WEBHOOK_URL must not contain quotes, backslashes or spaces"; exit 1 ;;
+esac
+
 STAMP=/home/node/.n8n/.demo-seed-hash
-HASH=$( (cat /seed/credentials.template.json /seed/workflows/*.json; echo "$POSTGRES_PASSWORD$REPLAY_TOKEN") | md5sum | cut -d' ' -f1)
+HASH=$( (cat /seed/credentials.template.json /seed/workflows/*.json
+         echo "$POSTGRES_PASSWORD$REPLAY_TOKEN$ESCALATE_AFTER_MINUTES$ESCALATION_WEBHOOK_URL") | md5sum | cut -d' ' -f1)
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$HASH" ]; then
   echo "[seed] workflows unchanged since last start, skipping import"
   exec n8n start
@@ -51,7 +67,15 @@ n8n import:credentials --input=/tmp/seed/credentials.json
 rm -f /tmp/seed/credentials.json
 
 echo "[seed] importing workflows"
-n8n import:workflow --separate --input=/seed/workflows
+mkdir -p /tmp/seed/workflows
+URL_SED=$(printf '%s' "$ESCALATION_WEBHOOK_URL" | sed -e 's/[|&]/\\&/g')
+for f in /seed/workflows/*.json; do
+  sed -e "s|__ESCALATE_AFTER_MINUTES__|${ESCALATE_AFTER_MINUTES}|g" \
+      -e "s|__ESCALATION_WEBHOOK_URL__|${URL_SED}|g" \
+      "$f" > "/tmp/seed/workflows/$(basename "$f")"
+done
+n8n import:workflow --separate --input=/tmp/seed/workflows
+rm -rf /tmp/seed/workflows
 # (--activeState=fromJson would save these steps, but n8n 3.x allows it only in
 #  queue/multi-main mode, so each workflow is published separately.)
 for id in enquiryIntake001 enquiryReplay0002 enquiryAutoRetry3; do
