@@ -17,6 +17,7 @@ N8N = os.environ.get("N8N_URL", "http://localhost:5678")
 MAILPIT = os.environ.get("MAILPIT_URL", "http://localhost:8025")
 TEAM_CHAT = os.environ.get("TEAM_CHAT_URL", "http://localhost:8026")
 ESCALATE_AFTER_MINUTES = int(os.environ.get("ESCALATE_AFTER_MINUTES", "15"))
+MAX_ALERT_ATTEMPTS = int(os.environ.get("MAX_ALERT_ATTEMPTS", "12"))
 REPLAY_TOKEN = os.environ.get("REPLAY_TOKEN", "local-demo-replay-token")
 PG_DSN = (
     "host=127.0.0.1 port=55432 dbname=intake user=intake "
@@ -28,9 +29,9 @@ def post_enquiry(payload, timeout=30):
     return requests.post(f"{N8N}/webhook/enquiry", json=payload, timeout=timeout)
 
 
-def replay(token=REPLAY_TOKEN, timeout=60):
+def replay(token=REPLAY_TOKEN, timeout=60, body=None):
     headers = {"X-Replay-Token": token} if token is not None else {}
-    return requests.post(f"{N8N}/webhook/replay", headers=headers, timeout=timeout)
+    return requests.post(f"{N8N}/webhook/replay", headers=headers, json=body, timeout=timeout)
 
 
 def db_rows(sql, params=None):

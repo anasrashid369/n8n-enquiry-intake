@@ -10,10 +10,14 @@
 #     restarting it.
 set -e
 
-# Escalation settings (second channel) are written into the workflows at import
+# Escalation settings (second channel) and the retry limit are written into the workflows at import
 # time, like the credentials below. Check them first: they end up in SQL/JSON.
 ESCALATE_AFTER_MINUTES=${ESCALATE_AFTER_MINUTES:-15}
 ESCALATION_WEBHOOK_URL=${ESCALATION_WEBHOOK_URL:-http://team-chat:8026/hooks/enquiry-alerts}
+MAX_ALERT_ATTEMPTS=${MAX_ALERT_ATTEMPTS:-12}
+case "$MAX_ALERT_ATTEMPTS" in
+  ''|*[!0-9]*|0|0*) echo "[seed] MAX_ALERT_ATTEMPTS must be a whole number of attempts, 1 or more"; exit 1 ;;
+esac
 case "$ESCALATE_AFTER_MINUTES" in
   ''|*[!0-9]*) echo "[seed] ESCALATE_AFTER_MINUTES must be a whole number of minutes"; exit 1 ;;
 esac
@@ -27,7 +31,7 @@ esac
 
 STAMP=/home/node/.n8n/.demo-seed-hash
 HASH=$( (cat /seed/credentials.template.json /seed/workflows/*.json
-         echo "$POSTGRES_PASSWORD$REPLAY_TOKEN$ESCALATE_AFTER_MINUTES$ESCALATION_WEBHOOK_URL") | md5sum | cut -d' ' -f1)
+         echo "$POSTGRES_PASSWORD$REPLAY_TOKEN$ESCALATE_AFTER_MINUTES$ESCALATION_WEBHOOK_URL$MAX_ALERT_ATTEMPTS") | md5sum | cut -d' ' -f1)
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$HASH" ]; then
   echo "[seed] workflows unchanged since last start, skipping import"
   exec n8n start
@@ -72,15 +76,25 @@ URL_SED=$(printf '%s' "$ESCALATION_WEBHOOK_URL" | sed -e 's/[|&]/\\&/g')
 for f in /seed/workflows/*.json; do
   sed -e "s|__ESCALATE_AFTER_MINUTES__|${ESCALATE_AFTER_MINUTES}|g" \
       -e "s|__ESCALATION_WEBHOOK_URL__|${URL_SED}|g" \
+      -e "s|__MAX_ALERT_ATTEMPTS__|${MAX_ALERT_ATTEMPTS}|g" \
       "$f" > "/tmp/seed/workflows/$(basename "$f")"
 done
 n8n import:workflow --separate --input=/tmp/seed/workflows
 rm -rf /tmp/seed/workflows
 # (--activeState=fromJson would save these steps, but n8n 3.x allows it only in
 #  queue/multi-main mode, so each workflow is published separately.)
+# Publishing runs a second n8n process next to the running one; both use n8n's
+# own SQLite database, which can be briefly locked (SQLITE_BUSY, seen once on a
+# fresh start). Retry a few times instead of failing the whole start.
 for id in enquiryIntake001 enquiryReplay0002 enquiryAutoRetry3; do
   echo "[seed] publishing $id"
-  n8n publish:workflow --id="$id"
+  n=0
+  until n8n publish:workflow --id="$id"; do
+    n=$((n + 1))
+    if [ "$n" -ge 5 ]; then echo "[seed] could not publish $id after 5 tries"; exit 1; fi
+    echo "[seed] publishing $id failed (try $n of 5), retrying in 5 s"
+    sleep 5
+  done
 done
 
 # The running n8n should pick up the newly published workflows by itself.

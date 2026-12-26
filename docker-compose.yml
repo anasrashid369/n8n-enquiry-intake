@@ -30,6 +30,11 @@ services:
     image: axllent/mailpit:${MAILPIT_VERSION:-v1.35.1}
     ports:
       - "127.0.0.1:8025:8025"    # web inbox: http://localhost:8025
+    environment:
+      # Empty = accept every recipient (normal). Test 17 sets a pattern so that
+      # one team address is rejected for good, like a real mail server rejecting
+      # an unknown mailbox (550). Not a setting a client build needs.
+      MP_SMTP_ALLOWED_RECIPIENTS: ${MAILPIT_ALLOWED_RECIPIENTS:-}
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 3s
@@ -69,6 +74,9 @@ services:
       # Second channel: tell a person when alerts have been failing this long.
       ESCALATE_AFTER_MINUTES: ${ESCALATE_AFTER_MINUTES:-15}
       ESCALATION_WEBHOOK_URL: ${ESCALATION_WEBHOOK_URL:-http://team-chat:8026/hooks/enquiry-alerts}
+      # Retry limit: after this many failed attempts (default 12 = about 1 hour
+      # at one retry every 5 minutes) an alert is set aside and reported once.
+      MAX_ALERT_ATTEMPTS: ${MAX_ALERT_ATTEMPTS:-12}
       GENERIC_TIMEZONE: UTC
       TZ: UTC
       N8N_DIAGNOSTICS_ENABLED: "false"

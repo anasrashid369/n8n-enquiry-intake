@@ -97,7 +97,7 @@ elif cmd == "status":
     psql("SELECT id, name, email, route, duplicate_count AS dups, alert_status, alert_attempts AS tries "
          "FROM enquiries ORDER BY id;")
     psql("SELECT enquiry_id, left(error, 60) AS error, failed_at FROM alert_failures ORDER BY id;")
-    psql("SELECT id, opened_at, notified_at, resolved_at, recovery_notified_at, notify_attempts AS tries, "
+    psql("SELECT id, kind, opened_at, notified_at, resolved_at, recovery_notified_at, notify_attempts AS tries, "
          "left(notify_error, 40) AS chat_error FROM escalations ORDER BY id;")
 elif cmd == "reset":
     psql("TRUNCATE alert_failures, enquiries, escalations RESTART IDENTITY CASCADE;")

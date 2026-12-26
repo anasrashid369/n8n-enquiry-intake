@@ -1,6 +1,6 @@
 # Enquiry intake that doesn't lose leads (n8n + Postgres, local demo)
 
-A small, tested n8n system for website enquiries. It validates each enquiry, saves it, merges accidental resubmissions, routes it to the right team and alerts them once. When the alert can't be sent, the lead is still saved, the failure is recorded, and an automatic retry every 5 minutes (or a protected manual replay) sends the missed alert **once**. (Strictly, "at least once": a second copy is possible only if n8n crashes in the middle of sending; see [design decision 5](docs/design-decisions.md).) If an enquiry's alert is still unsent after 15 minutes (checked with each 5-minute retry, so 15–20 minutes), **one** message goes to a second channel (a Slack/Teams-style webhook), and one more when alerts flow again. If n8n itself can't be reached, the form keeps the enquiry in the visitor's browser, offers an email link, and resends it when the intake is back.
+A small, tested n8n system for website enquiries. It validates each enquiry, saves it, merges accidental resubmissions, routes it to the right team and alerts them once. When the alert can't be sent, the lead is still saved, the failure is recorded, and an automatic retry every 5 minutes (or a protected manual replay) sends the missed alert **once**. (Strictly, "at least once": a second copy is possible only if n8n crashes in the middle of sending; see [design decision 5](docs/design-decisions.md).) If an enquiry's alert is still unsent after 15 minutes (checked with each 5-minute retry, so 15–20 minutes), **one** message goes to a second channel (a Slack/Teams-style webhook), and one more when alerts flow again. An alert that still fails after 12 attempts (about an hour; for example a wrong team address) stops being retried, is reported **once** in that channel for a person to fix, and no longer hides later outages. If n8n itself can't be reached, the form keeps the enquiry in the visitor's browser, offers an email link, and resends it when the intake is back.
 
 > **Personal demonstration project, not a client deployment.** Built by Anas Rashid to show how I build and test automations. Everything runs locally with dummy data; no email leaves your machine.
 
@@ -20,6 +20,7 @@ flowchart LR
   MK --> E{any alert unsent<br>over 15 min?}
   E -- new incident --> T[one message to team chat]
   E -- all sent again --> T2[one 'recovered' message]
+  MK -- 12th attempt failed --> G[set aside: one<br>'needs a person' message]
 ```
 
 ## What it demonstrates
@@ -36,6 +37,7 @@ flowchart LR
 | The automation server is down, so the website form just errors and the lead walks away | The form keeps the enquiry in the visitor's browser, shows an email link, and resends automatically (while the page is open, or when they come back); resends within 24 hours are merged, not duplicated | 12 (n8n really stopped, real form in a headless browser); 16 (browser storage blocked) |
 | Email stays broken and nobody notices for days | When an alert is still unsent after 15 minutes, **one** message to a team chat webhook (Slack/Teams style), then one "recovered" message; no names or emails in the chat | 13 |
 | The chat channel is down too | The failed chat post is recorded and retried; it still arrives once | 14 |
+| One alert can never be delivered (a wrong or deleted team address), so it is retried for ever and hides the next outage | After 12 failed attempts (about an hour) the alert is set aside: lead kept, error recorded, **one** "needs a person" chat message; the incident ends, a later outage is announced again; a person can retry it on purpose once fixed | 17 (Mailpit really refuses one team address; all 12 attempts are real replays) |
 | A typo in the escalation settings silently disables it | n8n refuses to start and says which setting is wrong | 15 |
 
 Design choices and their trade-offs are explained in [docs/design-decisions.md](docs/design-decisions.md).
@@ -55,6 +57,7 @@ The command returns when everything is ready (the n8n container reports *healthy
 - 2 minutes (118 s) on a quiet machine
 - 7 minutes (417 s) for an independent tester on the same laptop while another large download was running
 - 3 to 5 minutes (189 s and 299 s) for two fresh starts of the current version (with the team chat container), while a large download was running
+- 2 to 6 minutes (123 s, 161 s, 343 s and 329 s) for four fresh starts of the retry-limit version, on 26 Dec; one further fresh start stopped with `SQLITE_BUSY` (see Troubleshooting), before publishing was made to retry
 - about 75 seconds for later starts, when the workflows haven't changed (seeding is skipped)
 
 `--wait` prints nothing until n8n is ready. To watch progress, run `docker compose logs -f n8n` in a second terminal: it shows each `[seed]` step as it happens.
@@ -96,16 +99,18 @@ pytest -v
 If the Chromium download is a problem, `PLAYWRIGHT_CHANNEL=chrome pytest -v` (or `msedge`) uses a Chrome or Edge that is already installed instead.
 The tests use the running stack the way a website would: they POST to the webhook (test 12 uses the real form in a headless browser) and then check the real database, the real inbox and the team chat stand-in. Each test starts from an empty database, inbox and chat. Some tests really break things and always repair them afterwards, even if they fail:
 - test 9 stops Mailpit; tests 13 and 14 stop Mailpit and (14) the team chat receiver;
+- test 17 restarts Mailpit so that it refuses one team address (`support@`), then also stops it, and restores the normal Mailpit at the end;
 - test 12 stops **n8n itself** and waits for it to restart (64–107 s for that test in the runs so far), the slowest test;
-- test 15 starts three throwaway n8n containers with bad settings (the running one is not touched);
+- test 15 starts four throwaway n8n containers with bad settings (the running one is not touched);
 - test 16 blocks the browser's storage and stops n8n: the form must still send, and keep the enquiry in memory while the page is open.
 
-Tests 13 and 14 don't wait 15 minutes: they move the enquiry's timestamp back in the database. If you change `ESCALATE_AFTER_MINUTES`, set the same variable in the shell that runs `pytest`.
+Tests 13, 14 and 17 don't wait 15 minutes: they move the enquiry's timestamp back in the database. Test 17 doesn't wait an hour for 12 retries either: it calls the same replay 11 times in a row, each a real attempt against the real mail server. If you change `ESCALATE_AFTER_MINUTES` or `MAX_ALERT_ATTEMPTS`, set the same variable in the shell that runs `pytest`.
 
 ### Latest results (real runs, not illustrative)
 | Date | Environment | Result |
 |---|---|---|
-| 26 Dec 2026 (latest) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **18 passed in 408.55 s** after `docker compose down -v` and a fresh `up -d --wait` (447 s) with the current files (test 16 added), browser tests using Playwright's Chromium. Test 16 was also run against the previous form and failed as expected (stuck on "Sending…"). Not yet repeated by an independent tester. |
+| 26 Dec 2026 (latest, retry limit) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **20 passed in 767.89 s** after `docker compose down -v` and a fresh `up -d --wait` (329 s) with the current files (test 17 and a fourth test 15 case added), browser tests using Playwright's Chromium. The first full run of this version failed in test 17 only: the two chat messages due at the same moment arrived in the wrong order (fixed: posted 1 s apart, and the test no longer depends on their order). One earlier fresh start failed with `SQLITE_BUSY` while publishing the workflows (fixed: publishing is retried, see Troubleshooting). Test 17 was not run against the previous version. Not yet repeated by an independent tester. |
+| 26 Dec 2026 (earlier, 18-test version) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **18 passed in 408.55 s** after `docker compose down -v` and a fresh `up -d --wait` (447 s) with the current files (test 16 added), browser tests using Playwright's Chromium. Test 16 was also run against the previous form and failed as expected (stuck on "Sending…"). Not yet repeated by an independent tester. |
 | 26 Dec 2026 (earlier, 17-test version) | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9, Playwright 1.66.1 | **17 passed in 360.63 s** after `docker compose down -v` and a fresh `up -d --wait` (299 s) with the current files, browser test using Playwright's Chromium. An earlier full run on a fresh stack, with slightly earlier files and Google Chrome for the browser test: 17 passed in 652.72 s. Test 12 alone with the default headless browser: passed in 76 s. Not yet repeated by an independent tester. |
 | 24 Dec 2026 | Windows 11, Docker Desktop 29.6.1, n8n 3.7.6, Postgres 16, Python 3.11.9 | **11 passed in each of 2 runs** after a clean rebuild with the files at that time (93–96 s per run). An independent tester following only this README on the same machine: **11 passed in 122.74 s**, plus all four browser-form cases (valid, resubmitted, invalid email, HTML in the message) behaving as described. Earlier 10-test version: 10 passed in each of 4 runs. |
 
@@ -115,31 +120,33 @@ The 24 Dec results are for the earlier 11-test version. The 5-minute auto-retry 
 ```
 docker-compose.yml               n8n + Postgres + Mailpit + team chat stand-in
 db/init.sql                      tables + 5 functions (store/dedupe, mark alert, claim for replay,
-                                 check escalation, mark escalation)
+                                 check escalation, mark escalation); the retry limit lives here too
 n8n/seed/workflows/*.json        the three n8n workflows (intake, replay + escalation, 5-minute auto-retry)
 n8n/seed/credentials.template.json   local demo credentials (secrets come from env vars)
 n8n/seed/entrypoint.sh           imports and publishes the workflows on start
 form/index.html                  a plain demo enquiry form (keeps unsent enquiries and resends them)
 team-chat/receiver.py            local stand-in for a Slack/Teams incoming webhook (standard library only)
 demo.py                          helper for the 2-minute demo (standard library only)
-tests/                           18 end-to-end pytest cases (test_intake.py: 1–11, test_outages.py: 12–16)
+tests/                           20 end-to-end pytest cases (test_intake.py: 1–11, test_outages.py: 12–17)
 docs/design-decisions.md         why it's built this way, with trade-offs
 ```
 
 ## Configuration
 The defaults are **local demo values**. To change them, copy `.env.example` to `.env` and edit it (Compose reads it automatically):
-`POSTGRES_PASSWORD`, `REPLAY_TOKEN`, `N8N_ENCRYPTION_KEY`, `N8N_VERSION` (pinned to 3.7.6), `ESCALATE_AFTER_MINUTES` (default 15) and `ESCALATION_WEBHOOK_URL` (default: the local stand-in). Changing either escalation setting makes n8n re-import the workflows on the next start.
+`POSTGRES_PASSWORD`, `REPLAY_TOKEN`, `N8N_ENCRYPTION_KEY`, `N8N_VERSION` (pinned to 3.7.6), `ESCALATE_AFTER_MINUTES` (default 15), `ESCALATION_WEBHOOK_URL` (default: the local stand-in) and `MAX_ALERT_ATTEMPTS` (default 12: attempts per alert before it is set aside for a person; about an hour at one retry every 5 minutes). Changing any of these three makes n8n re-import the workflows on the next start. The database schema is created only on the very first start, so after updating from an older version of this repo run `docker compose down -v` once (this deletes the demo data).
+
+To retry alerts that were set aside, after fixing the cause (for example a wrong team address in `TEAM_INBOX`, which must be changed in both the intake workflow's **Validate** node and the replay workflow's **Compose alert** node): `POST /webhook/replay` with the `X-Replay-Token` header and the JSON body `{"retry_given_up": true}`. Each such call is one more attempt; the 5-minute schedule never sends it.
 
 The fallback email address shown by the form is `FALLBACK_EMAIL` at the top of the script in `form/index.html`.
 
-The routing rules (which service goes to which team inbox) are in the **Validate** node of the intake workflow (`ROUTES` and `TEAM_INBOX`).
+The routing rules (which service goes to which team inbox) are in the **Validate** node of the intake workflow (`ROUTES` and `TEAM_INBOX`). The replay workflow's **Compose alert** node has its own copy of `TEAM_INBOX`; change both.
 
 ## Not covered (deliberately, to keep it small)
 **If n8n is down and the visitor doesn't come back, the enquiry is lost.** The form keeps an unsent enquiry only in that visitor's browser: it is delivered if the page stays open or they open the site again later on the same device and browser. If they close the tab for good, use private browsing, or switch device, it is gone; the form shows an email link at that moment for this reason, and test 12 includes such a visitor to prove the limit. A client build that can't accept this would add a server-side fallback (for example the website's own server, or a second simple endpoint, storing the raw submission).
 
 **If n8n itself is down, nobody is told** (it can't escalate its own outage); a client build adds outside monitoring that checks n8n's health address. **If the database is down**, the intake answers with an error, the form keeps and resends the enquiry as above, and no escalation can be raised (it lives in the database). **If email and the chat channel both stay down**, everything is recorded and retried, but no person hears about it until one of them works. If an incident ends before the chat message could be delivered, nothing is sent afterwards.
 
-The escalation is tested only against the local stand-in, **not against real Slack or Microsoft Teams** (current Teams webhooks may need a different message body). It reaches a person between 15 and about 20 minutes after the enquiry arrived (by design; not timed), because it is checked when the 5-minute retry runs and is measured from the enquiry's arrival. **An alert that can never be delivered** (for example a wrong team address) keeps the incident open, so a later outage is not announced again, and retries have no upper limit. The automatic 5-minute schedule itself still has no automated test (the tests call the same replay directly).
+The escalation is tested only against the local stand-in, **not against real Slack or Microsoft Teams** (current Teams webhooks may need a different message body). It reaches a person between 15 and about 20 minutes after the enquiry arrived (by design; not timed), because it is checked when the 5-minute retry runs and is measured from the enquiry's arrival. **Alerts are retried at most 12 times** (configurable): an alert that can never be delivered, such as one to a wrong team address, is then set aside and reported once, and nothing retries it until a person does. The same limit applies in a long general email outage (over about an hour): all alerts waiting in it are set aside, reported once and must be retried by a person; the leads stay saved. The limit counts attempts, not time, so while n8n is down the hour stretches. The automatic 5-minute schedule itself still has no automated test (the tests call the same replay directly).
 
 **Limits of the browser outbox:** queued enquiries never expire and are not encrypted, so any script on the client's site (analytics, chat widgets) can read them, and so can the next person on a shared computer. If the browser blocks storage, the enquiry is kept only in memory and resent only while that page stays open (test 16). A late enquiry is stored with its delivery time; the original `queued_at` time isn't sent. A stale resend that now gets a 422 is deleted from the browser and lost. The form was tested only in Chromium/Chrome, not Safari or Firefox. Team chat timestamps are UTC.
 
@@ -163,6 +170,7 @@ Edge cases found by an independent tester: a request that isn't valid JSON gets 
 ## Troubleshooting
 - **Port already in use:** stop whatever uses 5678/8025/8026/55432, or change the left-hand port numbers in `docker-compose.yml`.
 - **`entrypoint.sh: not found` or `\r` errors on Windows:** the script must keep LF line endings. `.gitattributes` enforces this; if you copied the files another way, convert `n8n/seed/entrypoint.sh` to LF.
+- **n8n exits during the first start with `SQLITE_BUSY: database is locked`:** seen once while publishing the workflows (n8n's own SQLite database was briefly locked by the running n8n). The seed script now retries each publish up to 5 times; if it still fails, run `docker compose up -d --wait` again (seeding starts over).
 - **Start from scratch:** `docker compose down -v && docker compose up -d --wait`.
 - The log line "Failed to start Python task runner" is harmless: this demo uses only JavaScript Code nodes.
 

@@ -30,8 +30,10 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT * FROM claim_alerts_for_replay();",
-        "options": {}
+        "query": "SELECT * FROM claim_alerts_for_replay($1, $2);",
+        "options": {
+          "queryReplacement": "={{ [ __MAX_ALERT_ATTEMPTS__, $json.body?.retry_given_up === true ] }}"
+        }
       },
       "id": "b2e42501-286a-5ed5-8ab3-7696d5a6ea22",
       "name": "Claim failed alerts",
@@ -139,9 +141,9 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT * FROM mark_alert($1, $2, $3);",
+        "query": "SELECT * FROM mark_alert($1, $2, $3, $4);",
         "options": {
-          "queryReplacement": "={{ [ $json.id, $json.ok, $json.error ] }}"
+          "queryReplacement": "={{ [ $json.id, $json.ok, $json.error, __MAX_ALERT_ATTEMPTS__ ] }}"
         }
       },
       "id": "51b1330d-efea-51e9-b167-893fae3234a0",
@@ -161,7 +163,7 @@
     },
     {
       "parameters": {
-        "jsCode": "\n// Count what this replay did. When nothing was claimed, the input is a single empty item.\nconst all = $input.all().filter((i) => i.json.r_alert_status !== undefined);\nconst sent = all.filter((i) => i.json.r_alert_status === 'sent').length;\nreturn [{ json: { status: 'replayed', replayed: all.length, sent, failed: all.length - sent } }];\n"
+        "jsCode": "\n// Count what this replay did. When nothing was claimed, the input is a single empty item.\n// 'given_up' = this was the alert's last allowed attempt (MAX_ALERT_ATTEMPTS); it is not retried\n// automatically any more and the team chat is told once (design decision 15).\nconst all = $input.all().filter((i) => i.json.r_alert_status !== undefined);\nconst sent = all.filter((i) => i.json.r_alert_status === 'sent').length;\nconst given_up = all.filter((i) => i.json.r_alert_status === 'given_up').length;\nreturn [{ json: { status: 'replayed', replayed: all.length, sent, failed: all.length - sent - given_up, given_up } }];\n"
       },
       "id": "9dbcbac5-970f-582c-9716-c0f46f976f3a",
       "name": "Summarise",
@@ -175,7 +177,7 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={{ JSON.stringify({ ...$('Summarise').first().json, escalation: $json.r_kind ? $json.r_kind + ($json.r_delivered ? '_sent' : '_failed') : 'none' }) }}",
+        "responseBody": "={{ JSON.stringify({ ...$('Summarise').first().json, escalation: $input.all().filter((i) => i.json.r_kind).map((i) => i.json.r_kind + (i.json.r_delivered ? '_sent' : '_failed')).join(',') || 'none' }) }}",
         "options": {
           "responseCode": 200
         }
@@ -248,7 +250,7 @@
     },
     {
       "parameters": {
-        "jsCode": "\n// Build a Slack-style message ({\"text\": ...}). No names or emails: the chat\n// channel only needs to know that leads are waiting, not who they are.\nconst slackSafe = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst utc = (t) => new Date(t).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\nreturn $input.all().map((item, i) => {\n  const e = item.json;\n  let text;\n  if (e.r_kind === 'escalate') {\n    const n = Number(e.r_overdue);\n    text = `:warning: Enquiry alerts are failing. ${n} ${n === 1 ? 'enquiry has' : 'enquiries have'} ` +\n      `not reached the team inbox for over ${e.r_after_minutes} minutes (oldest received ${utc(e.r_oldest)}). ` +\n      'The leads are saved in the database and retries continue every 5 minutes. Please check the email service.' +\n      (e.r_error ? ` Last error: ${slackSafe(String(e.r_error).slice(0, 200))}` : '');\n  } else {\n    text = ':white_check_mark: Enquiry alerts are being delivered again. Every waiting alert has now been sent.';\n  }\n  return { json: { id: e.r_id, kind: e.r_kind, payload: { text } }, pairedItem: i };\n});\n"
+        "jsCode": "\n// Build a Slack-style message ({\"text\": ...}). No names or emails: the chat\n// channel only needs to know that leads are waiting, not who they are.\nconst slackSafe = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst utc = (t) => new Date(t).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\nconst lastError = (e) => (e.r_error ? ` Last error: ${slackSafe(String(e.r_error).slice(0, 200))}` : '');\nreturn $input.all().map((item, i) => {\n  const e = item.json;\n  let text;\n  if (e.r_kind === 'escalate') {\n    const n = Number(e.r_overdue);\n    text = `:warning: Enquiry alerts are failing. ${n} ${n === 1 ? 'enquiry has' : 'enquiries have'} ` +\n      `not reached the team inbox for over ${e.r_after_minutes} minutes (oldest received ${utc(e.r_oldest)}). ` +\n      'The leads are saved in the database and retries continue every 5 minutes. Please check the email service.' +\n      lastError(e);\n  } else if (e.r_kind === 'given_up') {\n    // One alert that can never be delivered (e.g. a wrong team address) must not keep retrying\n    // for ever or hide later outages: it is set aside and a person is asked to look, once.\n    const n = Number(e.r_overdue);\n    text = `:x: ${n} enquiry ${n === 1 ? 'alert' : 'alerts'} could not be delivered after ${e.r_attempts} attempts ` +\n      `and ${n === 1 ? 'is' : 'are'} no longer retried automatically (oldest received ${utc(e.r_oldest)}). ` +\n      `The ${n === 1 ? 'lead is' : 'leads are'} saved in the database. A person needs to check the team address ` +\n      'or the email account, then run the replay with retry_given_up.' + lastError(e);\n  } else {\n    const g = Number(e.r_given_up || 0);\n    text = g === 0\n      ? ':white_check_mark: Enquiry alerts are being delivered again. Every waiting alert has now been sent.'\n      // Not \"delivered again\": if every waiting alert was given up, email may still be down.\n      : ':information_source: No enquiry alert is waiting for a retry any more. ' +\n        `${g} could not be delivered and ${g === 1 ? 'needs' : 'need'} a person (reported separately); ` +\n        'all other alerts have been sent.';\n  }\n  return { json: { id: e.r_id, kind: e.r_kind, payload: { text } }, pairedItem: i };\n});\n"
       },
       "id": "c1a5e7d0-0e5c-4a8e-9b11-e5c000000003",
       "name": "Compose chat message",
@@ -267,6 +269,12 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.payload) }}",
         "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          },
           "timeout": 10000
         }
       },
