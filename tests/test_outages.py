@@ -15,6 +15,7 @@ import concurrent.futures
 import os
 import re
 import subprocess
+import time
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -323,6 +324,16 @@ def mailpit_rejects_support():
         recreate_mailpit("")             # always back to accepting everyone
 
 
+def chat_count_settles_at(n, timeout=30):
+    """Wait until the team chat holds n messages, then check that no extra one follows.
+    Used where the demo's live 5-minute auto-retry may be the run that posts the message."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and len(chat_messages()) < n:
+        time.sleep(0.5)
+    time.sleep(3)
+    return len(chat_messages()) == n
+
+
 def mails_to(address):
     return [m for m in mails() if m["To"][0]["Address"] == address]
 
@@ -341,19 +352,26 @@ def test_17_undeliverable_alert_gives_up_once_and_later_outages_are_announced(ma
     assert stuck["alert_status"] == "failed" and stuck["last_error"], stuck
 
     backdate_enquiries()
-    assert replay().json()["escalation"] == "escalate_sent"             # attempt 2: incident opens
-    assert len(chat_messages()) == 1
+    replay()                                                             # attempt 2: incident opens
+    assert chat_count_settles_at(1), [m["text"] for m in chat_messages()]
 
-    # Attempts 3 .. MAX, each a real replay against the real (rejecting) mail server.
-    for attempt in range(3, MAX_ALERT_ATTEMPTS + 1):
+    # Attempts 3 .. MAX, each a real replay against the real (rejecting) mail server. The demo's
+    # own 5-minute auto-retry is live during the suite and may add an attempt in between, so the
+    # loop follows the attempt count in the database instead of counting its own calls; the
+    # checks after the loop are exact (MAX attempts, MAX recorded failures, 3 chat messages).
+    for _ in range(MAX_ALERT_ATTEMPTS):
+        if db_rows("SELECT alert_status FROM enquiries WHERE id = %s", (stuck["id"],))[0]["alert_status"] == "given_up":
+            break
+        before = db_rows("SELECT alert_attempts FROM enquiries WHERE id = %s", (stuck["id"],))[0]["alert_attempts"]
         body = replay().json()
-        last = attempt == MAX_ALERT_ATTEMPTS
-        assert body["replayed"] == 1 and body["sent"] == 0, (attempt, body)
-        assert body["given_up"] == (1 if last else 0), (attempt, body)
-        assert body["escalation"] == ("given_up_sent,recovered_sent" if last else "none"), (attempt, body)
+        assert body["sent"] == 0 and body["given_up"] in (0, 1), (before, body)
+        if body["given_up"] == 0:
+            assert body["replayed"] in (0, 1) and body["escalation"] == "none", (before, body)
+    else:
+        raise AssertionError("the alert was never set aside")
 
+    assert chat_count_settles_at(3), [m["text"] for m in chat_messages()]
     msgs = [m["text"] for m in chat_messages()]
-    assert len(msgs) == 3, msgs
     # Both were due in the same check. n8n posts them 1 s apart, given-up notice first; the test
     # does not rely on arrival order (n8n's HTTP node doesn't wait for one post before the next).
     notice = [t for t in msgs[1:] if "could not be delivered after" in t]
@@ -383,20 +401,20 @@ def test_17_undeliverable_alert_gives_up_once_and_later_outages_are_announced(ma
                                 message="Can you help with SEO?")).status_code == 202
     assert replay().json()["escalation"] == "none"                      # under the threshold
     backdate_enquiries()
-    assert replay().json()["escalation"] == "escalate_sent"
+    replay()
     for _ in range(2):                                                   # overlapping replays
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             assert all(x.status_code == 200 for x in pool.map(lambda _: replay(), range(3)))
+    assert chat_count_settles_at(4), [m["text"] for m in chat_messages()]
     msgs = [m["text"] for m in chat_messages()]
-    assert len(msgs) == 4, msgs
     assert "1 enquiry has not reached the team inbox" in msgs[3]        # the given-up one isn't counted
 
     compose("start", "mailpit")                                          # same settings: support@ still refused
     wait_for_mailpit()
-    body = replay().json()
-    assert body["sent"] == 1 and body["escalation"] == "recovered_sent", body
+    replay()
+    assert chat_count_settles_at(5), [m["text"] for m in chat_messages()]
     msgs = [m["text"] for m in chat_messages()]
-    assert len(msgs) == 5 and "Every waiting alert has now been sent" in msgs[4], msgs
+    assert "Every waiting alert has now been sent" in msgs[4], msgs
     assert len(mails_to("seo-team@studio.example")) == 1
 
     esc = db_rows("SELECT kind, notified_at, resolved_at, recovery_notified_at, given_up_count "
